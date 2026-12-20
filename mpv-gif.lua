@@ -894,6 +894,9 @@ end
 ---@field url string? URL of the playing video, if it is not local
 
 local SUB_BASENAME = 'mpv-gif-gen_sub'
+-- Subtitles downloaded by yt-dlp use their own name so they can't be confused with
+-- files written by this script
+local YTDLP_SUB_BASENAME = 'mpv-gif-gen_ytsub'
 
 -- Seconds before the gif start to read bitmap subtitles from.
 -- ffmpeg drops subtitle images that start before the seek position, so an image
@@ -1080,7 +1083,7 @@ end
 ---@return string|nil
 local function find_downloaded_subtitle(dir)
   local files = utils.readdir(dir, 'files') or {}
-  local prefix = SUB_BASENAME .. '.'
+  local prefix = YTDLP_SUB_BASENAME .. '.'
   local best = nil
   for _, name in ipairs(files) do
     local matches = string.sub(name, 1, #prefix) == prefix
@@ -1115,7 +1118,7 @@ local function download_subtitle(plan, ctx, callback)
     '--path',
     options.tmp,
     '--output',
-    SUB_BASENAME .. '.%(ext)s',
+    YTDLP_SUB_BASENAME .. '.%(ext)s',
     '--force-overwrites',
   }
 
