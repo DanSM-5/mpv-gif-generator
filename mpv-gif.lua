@@ -430,7 +430,7 @@ local function get_file_names(options)
   end
 
   if not gifname or not videoname then
-    msg.warning('No available filename')
+    msg.warn('No available filename')
     mp.osd_message('No available filenames!')
     return '', '', ''
   end
@@ -521,7 +521,7 @@ local function get_tracks()
   -- retrieve information about currently selected tracks
   local tracks, err = utils.parse_json(mp.get_property('track-list'))
   if tracks == nil then
-    msg.warning("Couldn't parse track-list")
+    msg.warn("Couldn't parse track-list")
     return nil, nil, false
   end
 
