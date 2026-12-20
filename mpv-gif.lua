@@ -886,6 +886,8 @@ local function make_gif_internal(start_time_l, end_time_l, burn_subtitles, optio
     pathname,
     '-vf',
     filter_pal,
+    '-update',
+    '1', -- single image output, not an image sequence
     '-y',
     palette,
   }
