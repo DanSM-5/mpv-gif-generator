@@ -877,6 +877,7 @@ end
 ---@field codec string? Codec reported by mpv
 ---@field lang string? Language to request from yt-dlp
 ---@field delay number mpv's sub-delay in seconds
+---@field heartbeat string? Stream of the subtitle input to decode alongside embedded bitmap subtitles (see plan_subtitle)
 
 ---@class Subtitle A subtitle ready to be burned
 ---@field kind 'text'|'bitmap'
@@ -885,6 +886,7 @@ end
 ---@field external boolean Whether file is a different file than the video
 ---@field offset number Source time (seconds) of the first frame of the processed video
 ---@field delay number mpv's sub-delay in seconds
+---@field heartbeat string? Stream of the subtitle input to decode alongside embedded bitmap subtitles
 
 ---@class SubtitleContext
 ---@field options Options
@@ -965,6 +967,20 @@ local function plan_subtitle(info, is_local, pathname)
     return ytdlp_plan
   end
 
+  -- ffmpeg only notices that no subtitle image is coming when other streams of the
+  -- same input are decoded. Without that, overlay waits forever when there is no
+  -- image near the gif. Decode the audio (cheap), or the video if there is no audio.
+  local heartbeat = nil
+  if kind == 'bitmap' then
+    heartbeat = string.format('v:%d', info.video_index)
+    for _, track in ipairs(info.tracks) do
+      if track['type'] == 'audio' and not track['external'] then
+        heartbeat = 'a:0'
+        break
+      end
+    end
+  end
+
   return {
     kind = kind,
     source = pathname,
@@ -972,6 +988,7 @@ local function plan_subtitle(info, is_local, pathname)
     external = false,
     codec = sub['codec'],
     delay = delay,
+    heartbeat = heartbeat,
   }
 end
 
@@ -1183,6 +1200,7 @@ local function prepare_subtitle(plan, ctx, callback)
       external = plan.external,
       offset = ctx.offset,
       delay = plan.delay,
+      heartbeat = plan.heartbeat,
     })
   end
 end
@@ -1224,6 +1242,10 @@ local function build_filtergraph(video_index, filters, sub, pts_origin, sub_inpu
 
   if sub ~= nil and sub.kind == 'bitmap' then
     local sub_label = string.format('[%d:s:%d]', sub_input, sub.stream)
+    if sub.heartbeat ~= nil then
+      local sink = string.sub(sub.heartbeat, 1, 1) == 'a' and 'anullsink' or 'nullsink'
+      graph = graph .. string.format('[%d:%s]%s;', sub_input, sub.heartbeat, sink)
+    end
     if math.abs(sub.delay) >= 0.0005 then
       graph = graph .. sub_label .. 'setpts=' .. pts_shift(sub.delay) .. '[gifsub];'
       sub_label = '[gifsub]'
