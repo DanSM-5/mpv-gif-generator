@@ -26,9 +26,11 @@ local end_time = -1
 ---@field keyMakeGif string
 ---@field keyMakeGifSub string
 ---@field ffmpegCmd string
----@field ffprogCmd string
+---@field ffprogCmd string Deprecated: no longer used
 ---@field ytdlpCmd string
 ---@field ytdlpSubLang string
+---@field ytdlpAutoSubs boolean
+---@field paletteSubtitles boolean
 ---@field copyVideoCodec string
 ---@field copyAudioCodec string
 ---@field debug boolean
@@ -62,9 +64,11 @@ local default_options = {
   flags = 'lanczos', -- or "spline"
   customFilters = '',
   ffmpegCmd = 'ffmpeg',
-  ffprogCmd = 'ffprog',
+  ffprogCmd = '', -- Deprecated: no longer used. Kept so existing configs don't error.
   ytdlpCmd = 'yt-dlp',
-  ytdlpSubLang = 'en.*',
+  ytdlpSubLang = 'en.*', -- Fallback language regex when no subtitle track is selected in mpv
+  ytdlpAutoSubs = false, -- Fall back to auto-generated captions when no uploaded subtitles exist
+  paletteSubtitles = true, -- Render subtitles in the palette pass too (better subtitle colors)
   copyVideoCodec = 'copy',
   copyAudioCodec = 'copy',
   debug = false, -- for debug
@@ -184,11 +188,17 @@ end
 --     return string.gsub(s, '"', '"\\""')
 -- end
 
----Escape colon character for windows absolute paths
----@param s string Path to escape colons from
----@return string Escaped string
-local function escape_colon(s)
-  local escaped = string.gsub(s, ':', '\\:')
+---Escape a value (e.g. a file path) to be used as a filter option inside
+---an ffmpeg filtergraph. ffmpeg parses filtergraphs in two levels, so the
+---value is escaped twice:
+---  1. filter option level: \ ' :
+---  2. filtergraph level:   \ ' [ ] , ;
+---Ref: https://ffmpeg.org/ffmpeg-filters.html#Notes-on-filtergraph-escaping
+---@param s string Value to escape
+---@return string Escaped value, to be used without surrounding quotes
+local function ffmpeg_filter_escape(s)
+  local escaped = string.gsub(s, "[\\':]", '\\%0')
+  escaped = string.gsub(escaped, "[\\'%[%],;]", '\\%0')
   return escaped
 end
 
@@ -224,41 +234,6 @@ local function clean_string(s)
   -- Remove problematic chars from strings
   local escaped = string.gsub(s, '[\\/:|!?*%[%]"\'><, ]', [[_]]):gsub('[\n\r]', [[]])
   return escaped
-end
-
----Check if the given path to a video asset containers
----embedded subtitles.
----This is not a 100% accurate check but it works most of the times
----@param filepath string Path to video asset
----@return boolean Whether or not the video contains subtitles
-local function has_subtitles(filepath)
-  -- Command will return "subtitle" if subtitles are available (https://superuser.com/questions/1206714/ffmpeg-errors-out-when-no-subtitle-exists)
-  local args_ffprobe = {
-    'ffprobe',
-    '-loglevel',
-    'error',
-    '-select_streams',
-    's:0',
-    '-show_entries',
-    'stream=codec_type',
-    '-of',
-    'csv=p=0',
-    filepath,
-  }
-
-  log_verbose('[GIF][ARGS] ffprobe subtitle:', dump(args_ffprobe))
-
-  local ffprobe_res, ffprobe_err = mp.command_native({
-    name = 'subprocess',
-    args = args_ffprobe,
-    capture_stdout = true,
-    capture_stderr = true,
-  })
-
-  log_verbose('[GIF] Command ffprog complete. Res:', dump(ffprobe_res))
-  log_verbose('[GIF] Command ffprog err:', dump(ffprobe_err))
-
-  return ffprobe_res ~= nil and ffprobe_res['stdout'] ~= nil and string.find(ffprobe_res['stdout'], 'subtitle') ~= nil
 end
 
 ---Expand special strings for mpv such as ~/, ~~/, etc.
@@ -517,35 +492,118 @@ local function log_command_result(res, val, err, command, tmp)
   return 0
 end
 
----Attempt to extract the subtitle tracks to extract subtitles
----@return {id: integer}|nil
----@return { id: integer; codec: string; }|nil
----@return boolean Whether any of the tracks contain subtitles
+-- Subtitle codecs (as reported by mpv/ffmpeg) that are images rather than text.
+-- These can't be rendered by the "subtitles" filter and are overlaid instead.
+local BITMAP_SUB_CODECS = {
+  hdmv_pgs_subtitle = true,
+  pgs = true,
+  dvd_subtitle = true,
+  dvdsub = true,
+  dvb_subtitle = true,
+  dvbsub = true,
+  xsub = true,
+}
+
+-- Text subtitle codecs that can be stream-copied into a Matroska file as is.
+-- Others (e.g. mov_text from mp4 files) are converted to ASS.
+local COPYABLE_TEXT_SUB_CODECS = {
+  ass = true,
+  ssa = true,
+  subrip = true,
+  srt = true,
+  webvtt = true,
+}
+
+---@class Track Entry of mpv's track-list property
+---@field id integer
+---@field type 'video'|'audio'|'sub'
+---@field selected boolean
+---@field external boolean
+---@field codec string?
+---@field lang string?
+
+---@class TrackInfo
+---@field tracks Track[] All tracks reported by mpv
+---@field video Track|nil Selected video track
+---@field video_index integer Index of the selected video among the video streams of the file (ffmpeg's 0:v:N)
+---@field sub Track|nil Selected subtitle track, or the default to use if none is selected
+
+---Position of a track among the tracks of the same type in the same file
+---(the video itself, or an external file), as ffmpeg counts them in stream
+---specifiers like 0:s:N.
+---mpv track ids count tracks from all files, so they can't be used for this.
+---@param tracks Track[] All tracks
+---@param target Track Track to find the position of
+---@return integer
+local function stream_index(tracks, target)
+  local index = 0
+  local target_ff = target['ff-index']
+  local target_file = target['external'] and target['external-filename'] or nil
+  local seen_target = false
+  for _, track in ipairs(tracks) do
+    local file = track['external'] and track['external-filename'] or nil
+    if track == target then
+      seen_target = true
+    elseif track['type'] == target['type'] and file == target_file then
+      local ff = track['ff-index']
+      local before
+      if target_ff ~= nil and ff ~= nil then
+        before = ff < target_ff
+      else
+        before = not seen_target
+      end
+      if before then
+        index = index + 1
+      end
+    end
+  end
+  return index
+end
+
+---Read the tracks of the playing asset and find the selected ones
+---@return TrackInfo|nil
 local function get_tracks()
-  -- retrieve information about currently selected tracks
-  local tracks, err = utils.parse_json(mp.get_property('track-list'))
+  ---@type Track[]|nil
+  local tracks = mp.get_property_native('track-list')
   if tracks == nil then
-    msg.warn("Couldn't parse track-list")
-    return nil, nil, false
+    msg.warn("Couldn't read track-list")
+    return nil
   end
 
   local video = nil
-  local has_sub = false
   local sub = nil
+  local first_embedded_sub = nil
+  local first_sub = nil
 
   for _, track in ipairs(tracks) do
-    has_sub = has_sub or track['type'] == 'sub'
+    if track['type'] == 'sub' then
+      first_sub = first_sub or track
+      if not track['external'] then
+        first_embedded_sub = first_embedded_sub or track
+      end
+    end
 
     if track['selected'] == true then
-      if track['type'] == 'video' then
-        video = { id = track['id'] }
-      elseif track['type'] == 'sub' then
-        sub = { id = track['id'], codec = track['codec'] }
+      if track['type'] == 'video' and video == nil then
+        video = track
+      elseif track['type'] == 'sub' and sub == nil then
+        sub = track
       end
     end
   end
 
-  return video, sub, has_sub
+  ---@type TrackInfo
+  local info = {
+    tracks = tracks,
+    video = video,
+    video_index = video ~= nil and stream_index(tracks, video) or 0,
+    -- Keep previous behavior: with no subtitle selected, use the first one available
+    sub = sub or first_embedded_sub or first_sub,
+  }
+
+  log_verbose('[GIF][TRACKS] video:', dump(info.video), 'index:', info.video_index, 'sub:', dump(info.sub))
+
+  return info
 end
 
 --- Create the config for files based on the provided config
@@ -624,7 +682,6 @@ local function get_options()
   options.outputDirectory = ffmpeg_esc(expand_string(options.outputDirectory))
   options.ytdlpCmd = expand_string(options.ytdlpCmd)
   options.ffmpegCmd = expand_string(options.ffmpegCmd)
-  options.ffprogCmd = expand_string(options.ffprogCmd)
 
   log_verbose('[GIF][OPTIONS]:', utils.to_string(default_options))
 
@@ -809,13 +866,386 @@ local function cut_video(start_time_l, end_time_l, pathname, options)
   end)
 end
 
+---@class SubtitlePlan What subtitle to burn and where to get it from. Built synchronously from mpv state.
+---@field kind 'text'|'bitmap'|'ytdlp'
+---@field source string? File, URL or memory:// data containing the subtitle
+---@field stream integer Index of the subtitle among the subtitle streams of source
+---@field external boolean Whether source is a different file than the video
+---@field codec string? Codec reported by mpv
+---@field lang string? Language to request from yt-dlp
+---@field delay number mpv's sub-delay in seconds
+
+---@class Subtitle A subtitle ready to be burned
+---@field kind 'text'|'bitmap'
+---@field file string File containing the subtitle
+---@field stream integer Index of the subtitle among the subtitle streams of file
+---@field external boolean Whether file is a different file than the video
+---@field offset number Source time (seconds) of the first frame of the processed video
+---@field delay number mpv's sub-delay in seconds
+
+---@class SubtitleContext
+---@field options Options
+---@field start_time number Start time in the source video
+---@field end_time number End time in the source video
+---@field offset number Source time of the first frame of the processed video (start time for downloaded segments, 0 otherwise)
+---@field url string? URL of the playing video, if it is not local
+
+local SUB_BASENAME = 'mpv-gif-gen_sub'
+
+-- Seconds before the gif start to read bitmap subtitles from.
+-- ffmpeg drops subtitle images that start before the seek position, so an image
+-- already on screen at the gif start would be missing without this margin.
+local BITMAP_SUB_PREROLL = 10
+
+---Check if a string looks like a URL (http://, memory://, ...)
+---@param s string
+---@return boolean
+local function is_url(s)
+  return string.find(s, '^%a[%w+.-]*://') ~= nil
+end
+
+---Decide which subtitle to burn and how to obtain it
+---@param info TrackInfo|nil Tracks of the playing asset
+---@param is_local boolean Whether the playing asset is a local file
+---@param pathname string Path to the local video
+---@return SubtitlePlan|nil Nil if there is no subtitle to burn
+local function plan_subtitle(info, is_local, pathname)
+  local delay = mp.get_property_number('sub-delay', 0) or 0
+  local sub = info ~= nil and info.sub or nil
+
+  ---@type SubtitlePlan
+  local ytdlp_plan = {
+    kind = 'ytdlp',
+    stream = 0,
+    external = true,
+    lang = sub ~= nil and sub['lang'] or nil,
+    delay = delay,
+  }
+
+  if sub == nil then
+    -- yt-dlp may still find subtitles that mpv did not load
+    return (not is_local) and ytdlp_plan or nil
+  end
+
+  local kind = BITMAP_SUB_CODECS[sub['codec'] or ''] and 'bitmap' or 'text'
+
+  if sub['external'] then
+    local file = sub['external-filename'] or ''
+    local is_memory = string.find(file, '^memory://') ~= nil
+
+    -- Subtitles that mpv's ytdl_hook loaded from the web: let yt-dlp download them,
+    -- it handles cookies, headers and format selection.
+    if not is_local and is_url(file) and not is_memory then
+      return ytdlp_plan
+    end
+
+    if kind == 'bitmap' and not is_local then
+      msg.warn('Bitmap subtitles are only supported for local videos')
+      return nil
+    end
+
+    return {
+      kind = kind,
+      source = file,
+      stream = stream_index(info.tracks, sub),
+      external = true,
+      codec = sub['codec'],
+      delay = delay,
+    }
+  end
+
+  if not is_local then
+    -- The downloaded segment does not keep embedded streams of remote videos
+    return ytdlp_plan
+  end
+
+  return {
+    kind = kind,
+    source = pathname,
+    stream = stream_index(info.tracks, sub),
+    external = false,
+    codec = sub['codec'],
+    delay = delay,
+  }
+end
+
+---Notify that subtitles could not be prepared and the gif continues without them
+---@param reason string
+local function warn_subtitle_skipped(reason)
+  local message = 'GIF: ' .. reason .. ', continuing without subtitles'
+  msg.warn(message)
+  mp.osd_message(message, 3)
+end
+
+---Extract a text subtitle into a small Matroska file in the temporary directory.
+---Reading the subtitle from the full video is the slow part of burning subtitles,
+---so it is done once and both ffmpeg passes read the small file instead.
+---Font attachments are kept so styled ASS subtitles render with their fonts.
+---It also avoids escaping issues with the original file name.
+---@param plan SubtitlePlan
+---@param ctx SubtitleContext
+---@param callback fun(sub: Subtitle|nil)
+local function extract_text_subtitle(plan, ctx, callback)
+  local options = ctx.options
+  local source = plan.source or ''
+
+  -- mpv can hold subtitles in memory (memory://<data>). Write them to a file.
+  if string.find(source, '^memory://') then
+    local memory_file = options.tmp .. '/' .. SUB_BASENAME .. '_source'
+    local f = io.open(memory_file, 'wb')
+    if f == nil then
+      warn_subtitle_skipped('unable to write subtitle file')
+      callback(nil)
+      return
+    end
+    f:write(string.sub(source, #'memory://' + 1))
+    f:close()
+    source = memory_file
+  end
+
+  local output = options.tmp .. '/' .. SUB_BASENAME .. '.mks'
+  local codec = COPYABLE_TEXT_SUB_CODECS[plan.codec or ''] and 'copy' or 'ass'
+  -- Only read up to the end of the gif (plus the delay and a margin)
+  local read_until = ctx.end_time + math.abs(plan.delay) + 1
+
+  local args_extract = {
+    options.ffmpegCmd,
+    '-v',
+    'warning',
+    '-y',
+    '-i',
+    source,
+    '-map',
+    '0:s:' .. plan.stream,
+    '-map',
+    '0:t?', -- font attachments
+    '-c:t',
+    'copy',
+    '-c:s',
+    codec,
+    '-to',
+    tostring(read_until),
+    '-f',
+    'matroska', -- ffmpeg does not pick the muxer from the .mks extension
+    output,
+  }
+
+  log_verbose('[GIF][ARGS] ffmpeg subtitle:', dump(args_extract))
+
+  mp.command_native_async({
+    name = 'subprocess',
+    args = args_extract,
+    capture_stdout = true,
+    capture_stderr = true,
+  }, function(res, val, err)
+    if log_command_result(res, val, err, 'ffmpeg->subtitle', options.tmp) ~= 0 then
+      warn_subtitle_skipped('unable to read subtitles')
+      callback(nil)
+      return
+    end
+
+    -- The track has no subtitle up to the end of the gif
+    if val ~= nil and val['stderr'] ~= nil and string.find(val['stderr'], 'Output file is empty') then
+      warn_subtitle_skipped('no subtitles in the selected range')
+      callback(nil)
+      return
+    end
+
+    callback({
+      kind = 'text',
+      file = output,
+      stream = 0,
+      external = true,
+      offset = ctx.offset,
+      delay = plan.delay,
+    })
+  end)
+end
+
+---Escape a language code to be used as a literal in yt-dlp's --sub-langs regex
+---@param lang string
+---@return string
+local function lang_to_regex(lang)
+  local escaped = string.gsub(lang, '[%^%$%(%)%.%[%]%*%+%?%{%}|\\]', '\\%0')
+  return escaped
+end
+
+---Find the subtitle file downloaded by yt-dlp.
+---yt-dlp names it <basename>.<lang>.<ext>. If several languages matched,
+---the shortest name is picked (e.g. "en" over "en-US").
+---@param dir string Directory where yt-dlp saved the subtitles
+---@return string|nil
+local function find_downloaded_subtitle(dir)
+  local files = utils.readdir(dir, 'files') or {}
+  local prefix = SUB_BASENAME .. '.'
+  local best = nil
+  for _, name in ipairs(files) do
+    local matches = string.sub(name, 1, #prefix) == prefix
+      and string.find(name, '%.part$') == nil
+      and string.find(name, '%.ytdl$') == nil
+    if matches and (best == nil or #name < #best or (#name == #best and name < best)) then
+      best = name
+    end
+  end
+  return best ~= nil and (dir .. '/' .. best) or nil
+end
+
+---Download the subtitles of a remote video with yt-dlp.
+---Only the subtitles are downloaded, for the whole video, so their timing is
+---relative to the start of the video and not to the downloaded segment.
+---@param plan SubtitlePlan
+---@param ctx SubtitleContext
+---@param callback fun(sub: Subtitle|nil)
+local function download_subtitle(plan, ctx, callback)
+  local options = ctx.options
+  local langs = plan.lang ~= nil and plan.lang ~= '' and lang_to_regex(plan.lang) or options.ytdlpSubLang
+
+  local args_ytdlp = {
+    options.ytdlpCmd,
+    '--skip-download',
+    '--no-playlist',
+    '--write-subs',
+    '--sub-langs',
+    langs,
+    '--sub-format',
+    'ass/srt/vtt/best', -- Formats ffmpeg can render
+    '--path',
+    options.tmp,
+    '--output',
+    SUB_BASENAME .. '.%(ext)s',
+    '--force-overwrites',
+  }
+
+  if options.ytdlpAutoSubs then
+    -- yt-dlp prefers uploaded subtitles over auto-generated ones for the same language
+    table.insert(args_ytdlp, '--write-auto-subs')
+  end
+
+  table.insert(args_ytdlp, ctx.url)
+
+  log_verbose('[GIF][ARGS] yt-dlp subtitle:', dump(args_ytdlp))
+
+  mp.command_native_async({
+    name = 'subprocess',
+    args = args_ytdlp,
+    capture_stdout = true,
+    capture_stderr = true,
+  }, function(res, val, err)
+    if log_command_result(res, val, err, 'yt-dlp->subtitle', options.tmp) ~= 0 then
+      warn_subtitle_skipped('unable to download subtitles')
+      callback(nil)
+      return
+    end
+
+    local file = find_downloaded_subtitle(options.tmp)
+    if file == nil then
+      warn_subtitle_skipped(string.format('no subtitles found for "%s"', langs))
+      callback(nil)
+      return
+    end
+
+    log_verbose('[GIF][YTDLP] Subtitle downloaded:', file)
+
+    callback({
+      kind = 'text',
+      file = file,
+      stream = 0,
+      external = true,
+      offset = ctx.offset,
+      delay = plan.delay,
+    })
+  end)
+end
+
+---Get the subtitle described by the plan ready to be burned
+---@param plan SubtitlePlan|nil
+---@param ctx SubtitleContext
+---@param callback fun(sub: Subtitle|nil)
+local function prepare_subtitle(plan, ctx, callback)
+  if plan == nil then
+    callback(nil)
+  elseif plan.kind == 'ytdlp' then
+    download_subtitle(plan, ctx, callback)
+  elseif plan.kind == 'text' then
+    extract_text_subtitle(plan, ctx, callback)
+  else
+    -- Bitmap subtitles are read directly by the overlay filter
+    callback({
+      kind = 'bitmap',
+      file = plan.source or '',
+      stream = plan.stream,
+      external = plan.external,
+      offset = ctx.offset,
+      delay = plan.delay,
+    })
+  end
+end
+
+---Format a timestamp shift as a setpts expression
+---@param seconds number
+---@return string
+local function pts_shift(seconds)
+  if seconds >= 0 then
+    return string.format('PTS+%.3f/TB', seconds)
+  end
+  return string.format('PTS-%.3f/TB', -seconds)
+end
+
+---Filter that renders a text subtitle file.
+---The subtitles filter picks the subtitle to show from the frame timestamp, so frames are
+---shifted to the source time while rendering and shifted back afterwards.
+---@param file string Subtitle file
+---@param shift number Seconds to add to frame timestamps to get the subtitle time
+---@return string
+local function text_subtitle_filter(file, shift)
+  local filter = 'subtitles=filename=' .. ffmpeg_filter_escape(file)
+  if math.abs(shift) < 0.0005 then
+    return filter
+  end
+  return string.format('setpts=%s,%s,setpts=%s', pts_shift(shift), filter, pts_shift(-shift))
+end
+
+---Build the filtergraph that processes the video, burning subtitles if any
+---@param video_index integer Index of the video stream in the first input
+---@param filters string User filters (scale, fps, ...)
+---@param sub Subtitle|nil Subtitle to burn
+---@param pts_origin number Source time of frames with timestamp 0 in this ffmpeg pass
+---@param sub_input integer Input index of bitmap subtitles
+---@return string Filtergraph with an unlabeled output
+local function build_filtergraph(video_index, filters, sub, pts_origin, sub_input)
+  local graph = ''
+  local video = string.format('[0:v:%d]', video_index)
+
+  if sub ~= nil and sub.kind == 'bitmap' then
+    local sub_label = string.format('[%d:s:%d]', sub_input, sub.stream)
+    if math.abs(sub.delay) >= 0.0005 then
+      graph = graph .. sub_label .. 'setpts=' .. pts_shift(sub.delay) .. '[gifsub];'
+      sub_label = '[gifsub]'
+    end
+    -- Overlay at the source resolution, before scaling. The subtitle canvas can be larger
+    -- than the video (e.g. 1080p PGS on a cropped video): center it and align it to the bottom.
+    graph = graph .. video .. sub_label .. 'overlay=x=(W-w)/2:y=H-h:eof_action=pass[gifbase];'
+    video = '[gifbase]'
+  end
+
+  local chain = video .. (filters ~= '' and filters or 'null')
+
+  if sub ~= nil and sub.kind == 'text' then
+    -- Rendered after scaling so text is drawn at the gif resolution
+    chain = chain .. ',' .. text_subtitle_filter(sub.file, pts_origin - sub.delay)
+  end
+
+  return graph .. chain
+end
+
 ---Creates a gif using ffmpeg
 ---@param start_time_l number Gif start time
 ---@param end_time_l number Gif end time
----@param burn_subtitles boolean Whether or not try to burn subtitles
 ---@param options Options Options for the gif creation
 ---@param pathname string Path to the video to process
-local function make_gif_internal(start_time_l, end_time_l, burn_subtitles, options, pathname)
+---@param video_index integer|nil Index of the video stream to use. Nil if there is no video
+---@param sub Subtitle|nil Subtitle to burn into the gif
+local function make_gif_internal(start_time_l, end_time_l, options, pathname, video_index, sub)
   -- Check time setup is in range
   if start_time_l == -1 or end_time_l == -1 or start_time_l >= end_time_l then
     mp.osd_message('Invalid start/end time.')
@@ -834,46 +1264,50 @@ local function make_gif_internal(start_time_l, end_time_l, burn_subtitles, optio
     return
   end
 
-  local sel_video, sel_sub, has_sub = get_tracks()
-
-  if sel_video == nil then
+  if video_index == nil then
     mp.osd_message('GIF abort: no video')
     msg.info('No video selected')
     delete_lock_file(gifname)
     return
   end
 
-  msg.info('Creating GIF' .. (burn_subtitles and ' (with subtitles)' or ''))
-  mp.osd_message('Creating GIF' .. (burn_subtitles and ' (with subtitles)' or ''))
-
-  local subtitle_filter = ''
-  -- add subtitles only for final rendering as it slows down significantly
-  if burn_subtitles and has_sub and is_local_file() then
-    local sid
-    -- TODO: implement usage of different subtitle formats (i.e. bitmap ones, …)
-    if sel_sub == nil then
-      sid = 0
-    else
-      -- mpv starts counting subtitles with one
-      sid = sel_sub['id'] - 1
-    end
-    -- sid = (sel_sub == nil and 0 or sel_sub["id"] - 1)
-    subtitle_filter = string.format(",subtitles='%s':si=%d", escape_colon(pathname), sid)
-  elseif burn_subtitles and not is_local_file() and has_subtitles(pathname) then
-    subtitle_filter = string.format(",subtitles='%s':si=0", escape_colon(pathname))
-  elseif burn_subtitles then
-    msg.info('There are no subtitle tracks')
-    mp.osd_message('GIF: ignoring subtitle request')
-  end
+  local with_subs_msg = sub ~= nil and ' (with subtitles)' or ''
+  msg.info('Creating GIF' .. with_subs_msg)
+  mp.osd_message('Creating GIF' .. with_subs_msg)
 
   local position = start_time_l
   local duration = end_time_l - start_time_l
   local palette = options.palette
   local filters = options.filters
+  local palette_sub = options.paletteSubtitles and sub or nil
 
-  -- set arguments
-  local v_track = string.format('[0:v:%d] ', sel_video['id'] - 1)
-  local filter_pal = v_track .. filters .. ',palettegen=stats_mode=diff'
+  ---Input arguments for bitmap subtitles. They are read from their own input
+  ---(the video itself for embedded ones) that starts a bit earlier than the video.
+  ---With -copyts both inputs keep source timestamps, so overlay keeps them in sync.
+  ---@param s Subtitle|nil
+  ---@return string[]
+  local function sub_input_args(s)
+    if s == nil or s.kind ~= 'bitmap' then
+      return {}
+    end
+    if s.external then
+      -- ffmpeg seeks relative to each file's start time, which differs between the
+      -- video and a subtitle file. Subtitle files are small: read them from the start.
+      return { '-t', tostring(position + duration + 1), '-i', s.file }
+    end
+    local sub_start = math.max(0, position - BITMAP_SUB_PREROLL)
+    -- Stop reading shortly after the gif end instead of waiting for the next subtitle
+    local sub_duration = position - sub_start + duration + 1
+    return { '-ss', tostring(sub_start), '-t', tostring(sub_duration), '-i', s.file }
+  end
+
+  -- Both passes use -copyts: frames keep the timestamps of the processed file, so
+  -- frames with timestamp T show source time T + offset (offset is non zero for
+  -- downloaded segments only)
+  local pts_origin = sub ~= nil and sub.offset or 0
+
+  local filter_pal = build_filtergraph(video_index, filters, palette_sub, pts_origin, 1)
+    .. ',palettegen=stats_mode=diff'
   local args_palette = {
     options.ffmpegCmd,
     '-v',
@@ -882,17 +1316,18 @@ local function make_gif_internal(start_time_l, end_time_l, burn_subtitles, optio
     tostring(position),
     '-t',
     tostring(duration),
+    '-copyts',
     '-i',
     pathname,
-    '-vf',
-    filter_pal,
-    '-update',
-    '1', -- single image output, not an image sequence
-    '-y',
-    palette,
   }
+  for _, arg in ipairs(sub_input_args(palette_sub)) do
+    table.insert(args_palette, arg)
+  end
+  for _, arg in ipairs({ '-lavfi', filter_pal, '-an', '-sn', '-update', '1', '-y', palette }) do
+    table.insert(args_palette, arg)
+  end
 
-  local filter_gif = v_track .. filters .. subtitle_filter .. ' [x]; '
+  local filter_gif = build_filtergraph(video_index, filters, sub, pts_origin, 2) .. ' [x]; '
   filter_gif = filter_gif .. '[x][1:v] paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle'
   local args_gif = {
     options.ffmpegCmd,
@@ -907,14 +1342,22 @@ local function make_gif_internal(start_time_l, end_time_l, burn_subtitles, optio
     pathname,
     '-i',
     palette, -- open files
+  }
+  for _, arg in ipairs(sub_input_args(sub)) do
+    table.insert(args_gif, arg)
+  end
+  for _, arg in ipairs({
     '-an', -- remove audio
+    '-sn', -- remove subtitle streams
     '-ss',
     tostring(position), -- required for burning subtitles
     '-lavfi',
     filter_gif,
     '-y',
     tmpgif, -- output
-  }
+  }) do
+    table.insert(args_gif, arg)
+  end
 
   local palette_cmd = {
     name = 'subprocess',
@@ -971,13 +1414,14 @@ end
 ---and options.
 ---@param start_time_l number Start time for gif or video
 ---@param end_time_l number End time for gif or video
----@param with_subtitles boolean Whether or not to include subtitles
 ---@param options Options Options for the file processing
 ---@param pathname string Path to local video
 ---@param was_downloaded boolean Flag that indicates if the video segment was downloaded with yt-dlp
-local function process_local_video(start_time_l, end_time_l, with_subtitles, options, pathname, was_downloaded)
+---@param video_index integer|nil Index of the video stream to use
+---@param sub Subtitle|nil Subtitle to burn into the gif
+local function process_local_video(start_time_l, end_time_l, options, pathname, was_downloaded, video_index, sub)
   if options.save_gif then
-    make_gif_internal(start_time_l, end_time_l, with_subtitles, options, pathname)
+    make_gif_internal(start_time_l, end_time_l, options, pathname, video_index, sub)
   else
     delete_lock_file(options.gifname)
   end
@@ -1000,22 +1444,16 @@ end
 ---This function is only called when the video is not local
 ---@param start_time_l number Start time for gif
 ---@param end_time_l number End time for gif
----@param burn_subtitles boolean Whether or not to attempt to include subtitles
 ---@param options Options Options for the gif creation process
-local function download_video_segment(start_time_l, end_time_l, burn_subtitles, options)
-  -- Check time setup is in range
-  if start_time_l == -1 or end_time_l == -1 or start_time_l >= end_time_l then
-    mp.osd_message('Invalid start/end time.')
-    delete_lock_file(options.gifname)
-    delete_lock_file(options.videoname)
-    return
-  end
-
-  msg.info('Start video segment download' .. (burn_subtitles and ' (with subtitles)' or ''))
-  mp.osd_message('Start video segment download' .. (burn_subtitles and ' (with subtitles)' or ''))
+---@param callback fun(segment: string|nil) Called with the path to the segment, or nil if the download failed
+local function download_video_segment(start_time_l, end_time_l, options, callback)
+  msg.info('Start video segment download')
+  mp.osd_message('Start video segment download')
 
   local url = mp.get_property('path', '')
 
+  -- Subtitles are downloaded separately (see download_subtitle) as
+  -- --download-sections does not cut them to the segment.
   local args_ytdlp = {
     options.ytdlpCmd,
     '-v', -- For debug
@@ -1035,20 +1473,6 @@ local function download_video_segment(start_time_l, end_time_l, burn_subtitles, 
     url,
   }
 
-  -- Pass flags to embed subtitles. Subtitles support depend on video.
-  if burn_subtitles then
-    -- Embed Subtitles
-    -- https://www.reddit.com/r/youtubedl/comments/wrjaa6/burn_subtitle_while_downloading_video
-    table.insert(args_ytdlp, '--embed-subs')
-    table.insert(args_ytdlp, '--sub-langs')
-    table.insert(args_ytdlp, options.ytdlpSubLang)
-    -- TODO: Study if these options can be used
-    -- table.insert(args_ytdlp, "--postprocessor-args")
-    -- table.insert(args_ytdlp, "EmbedSubtitle:-disposition:s:0 forced")
-    -- table.insert(args_ytdlp, "--merge-output-format")
-    -- table.insert(args_ytdlp, "mp4")
-  end
-
   log_verbose('[GIF][ARGS] yt-dlp:', dump(args_ytdlp))
 
   local ytdlp_cmd = {
@@ -1063,6 +1487,7 @@ local function download_video_segment(start_time_l, end_time_l, burn_subtitles, 
     if log_command_result(res, val, err, 'yt-dlp', options.tmp) ~= 0 then
       delete_lock_file(options.gifname)
       delete_lock_file(options.videoname)
+      callback(nil)
       return
     end
 
@@ -1071,11 +1496,10 @@ local function download_video_segment(start_time_l, end_time_l, burn_subtitles, 
     -- It is possible that the download completes but the output is either a bad video
     -- or empty due to the some encoding issue with youtube source.
     log_verbose('[GIF][YTDLP] Completed with success status code. For errors review the output video.')
-    local duration = end_time_l - start_time_l
     msg.info(message)
     mp.osd_message(message)
 
-    process_local_video(0, duration, burn_subtitles, options, segment, true)
+    callback(segment)
   end)
 end
 
@@ -1084,6 +1508,13 @@ end
 local function process_gif_request(with_subtitles)
   local start_time_l = start_time
   local end_time_l = end_time
+
+  -- Check time setup is in range before preparing anything
+  if start_time_l == -1 or end_time_l == -1 or start_time_l >= end_time_l then
+    mp.osd_message('Invalid start/end time.')
+    return
+  end
+
   local options = get_options()
   -- Prepare temporary files directory
   ensure_out_dir(options.tmp)
@@ -1095,11 +1526,63 @@ local function process_gif_request(with_subtitles)
   create_lock_file(options.gifname)
   create_lock_file(options.videoname)
 
-  if is_local_file() then
-    process_local_video(start_time_l, end_time_l, with_subtitles, options, get_path(), false)
-  else
-    download_video_segment(start_time_l, end_time_l, with_subtitles, options)
+  -- Read mpv state now: it may change while files are prepared
+  local is_local = is_local_file()
+  local pathname = is_local and get_path() or mp.get_property('path', '')
+  local info = get_tracks()
+  local has_video = info ~= nil and info.video ~= nil
+
+  local plan = nil
+  if with_subtitles and options.save_gif then
+    plan = plan_subtitle(info, is_local, pathname)
+    if plan == nil then
+      msg.info('There are no subtitle tracks')
+      mp.osd_message('GIF: ignoring subtitle request')
+    end
   end
+
+  ---@type SubtitleContext
+  local ctx = {
+    options = options,
+    start_time = start_time_l,
+    end_time = end_time_l,
+    offset = is_local and 0 or start_time_l,
+    url = (not is_local) and pathname or nil,
+  }
+
+  if is_local then
+    prepare_subtitle(plan, ctx, function(sub)
+      local video_index = has_video and info.video_index or nil
+      process_local_video(start_time_l, end_time_l, options, pathname, false, video_index, sub)
+    end)
+    return
+  end
+
+  -- Remote video: download the segment and the subtitles in parallel
+  local pending = 2
+  local segment = nil
+  local subtitle = nil
+
+  local function on_ready()
+    pending = pending - 1
+    if pending > 0 or segment == nil then
+      -- Wait for the other task, or the segment download failed (lock files are already removed)
+      return
+    end
+    -- The downloaded segment only contains one video stream
+    local video_index = has_video and 0 or nil
+    process_local_video(0, end_time_l - start_time_l, options, segment, true, video_index, subtitle)
+  end
+
+  download_video_segment(start_time_l, end_time_l, options, function(path)
+    segment = path
+    on_ready()
+  end)
+
+  prepare_subtitle(plan, ctx, function(sub)
+    subtitle = sub
+    on_ready()
+  end)
 end
 
 -- Functions for keybindings

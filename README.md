@@ -20,7 +20,6 @@ What's different from the other versions?
 - ffmpeg
 - mpv
 - yt-dlp (optional)
-- ffprob (optional, should come along ffmpeg)
 
 ## Demo
 ![rice](img/🍚.gif)
@@ -54,7 +53,25 @@ The script has one key configurable which can be any key from A-Z in the keyboar
 
 You can of course map any of the 4 keybinfings separately using `keyStartTime`, `keyEndTime`, `keyMakeGif` and `keyMakeGifSub`. Any keybinding not provided will default to the default key (g or any set as `key` in the config).
 
-**Note:** Rendering of gifs with subtitles is a bit limited as only non-bitmap ones are currently supported and the generation can take quite long when the file is in a network share or similar.
+### Subtitles
+
+<kbd>Ctrl+G</kbd> burns the subtitle track selected in mpv into the gif. If no track is selected, the first
+available one is used. mpv's `sub-delay` is applied.
+
+| Source                                                     | Supported |
+| ---------------------------------------------------------- | --------- |
+| Embedded text subtitles (SRT, ASS/SSA, WebVTT, mp4 mov_text) | Yes       |
+| Embedded bitmap subtitles (PGS, DVD, DVB)                  | Yes       |
+| External text files (`.srt`, `.ass`, `.vtt`, ...)          | Yes       |
+| External bitmap files (`.sup`, VobSub `.idx`)              | Yes       |
+| Videos played with `yt-dlp`                                | Yes, text only |
+
+- Styled ASS subtitles keep their embedded fonts.
+- Videos played with `yt-dlp`: the subtitles are downloaded with `yt-dlp` in the language of the track selected in
+  mpv, or `ytdlpSubLang` if none is selected. Set `ytdlpAutoSubs=yes` to fall back to auto-generated captions.
+- Subtitle styling options from mpv (`sub-scale`, `sub-font`, ...) are not applied.
+- Subtitles are also used when generating the gif palette (`paletteSubtitles`), otherwise subtitle colors
+  may be missing from the palette and the text looks noisy or discolored.
 
 ### Segments download
 
@@ -120,15 +137,21 @@ keyMakeGifSub=""
 # Command used for ffmpeg. Useful if ffmpeg is not in the path. It supports mpv expansions.
 ffmpegCmd=ffmpeg
 
-# Command used for ffprog. Useful if ffmpeg is not in the path. It supports mpv expansions.
-ffprogCmd=ffprog
-
 # Command used for yt-dlp. Useful if yt-dlp is not in the path. It supports mpv expansions.
 ytdlpCmd=yt-dlp
 
-# If adding subtitles and video is played by yt-dlp, this will be passed to yt-dlp to filter
+# If adding subtitles and video is played by yt-dlp, the language of the subtitle track selected
+# in mpv is requested. If no track is selected, this will be passed to yt-dlp to filter
 # the language of the subtitles. Default to english only subtitles.
 ytdlpSubLang="en.*"
+
+# If adding subtitles and video is played by yt-dlp, use auto-generated captions when the video
+# has no uploaded subtitles in the requested language.
+ytdlpAutoSubs=no
+
+# Render subtitles when generating the gif palette too. It makes subtitle colors accurate.
+# Disable it only if gif creation with subtitles is too slow.
+paletteSubtitles=yes
 
 # When cutting a local video you can specify a codec for reencoding the video like "libx256"
 # Using "copy" will preserver the original video codec.
