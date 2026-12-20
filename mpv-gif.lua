@@ -314,7 +314,10 @@ end
 --     return str:match("(.*"..sep..")")
 -- end
 
-math.randomseed(os.time(), tonumber(tostring(os.time()):reverse():sub(1, 9)))
+-- Seed with the process id too: mpv instances started in the same second would
+-- otherwise generate the same ids and share temporary directories
+local pid = utils.getpid and utils.getpid() or 0
+math.randomseed(os.time() * 1000 + pid % 1000)
 local random = math.random
 ---Generate a pseudo random UUID for temporary file storage
 ---This ensures that multiple gifs can be made simultaneously without
