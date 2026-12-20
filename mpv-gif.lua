@@ -145,8 +145,12 @@ local function replace_lock_file(source, destination)
   log_verbose(message)
   delete_lock_file(destination)
   if not IS_WINDOWS then
-    local ok, err = os.execute(string.format('mv "%s" "%s"', source, destination))
-    return ok or false, 'Unable to move temp file: ' .. err
+    -- Lua 5.1/LuaJIT return the exit code, Lua 5.2+ return true|nil, 'exit', code
+    local result, _, code = os.execute(string.format('mv "%s" "%s"', source, destination))
+    if result == true or result == 0 then
+      return true
+    end
+    return false, 'Unable to move temp file. Exit code: ' .. tostring(code or result)
   end
   local ok, err = os.rename(source, destination)
   return ok, err
