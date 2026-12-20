@@ -529,6 +529,7 @@ local COPYABLE_TEXT_SUB_CODECS = {
 ---@field tracks Track[] All tracks reported by mpv
 ---@field video Track|nil Selected video track
 ---@field video_index integer Index of the selected video among the video streams of the file (ffmpeg's 0:v:N)
+---@field audio_index integer|nil Index of the selected audio among the audio streams of the file. Nil if none or external
 ---@field sub Track|nil Selected subtitle track, or the default to use if none is selected
 
 ---Position of a track among the tracks of the same type in the same file
@@ -574,6 +575,7 @@ local function get_tracks()
   end
 
   local video = nil
+  local audio = nil
   local sub = nil
   local first_embedded_sub = nil
   local first_sub = nil
@@ -589,6 +591,8 @@ local function get_tracks()
     if track['selected'] == true then
       if track['type'] == 'video' and video == nil then
         video = track
+      elseif track['type'] == 'audio' and audio == nil then
+        audio = track
       elseif track['type'] == 'sub' and sub == nil then
         sub = track
       end
@@ -600,6 +604,7 @@ local function get_tracks()
     tracks = tracks,
     video = video,
     video_index = video ~= nil and stream_index(tracks, video) or 0,
+    audio_index = (audio ~= nil and not audio['external']) and stream_index(tracks, audio) or nil,
     -- Keep previous behavior: with no subtitle selected, use the first one available
     sub = sub or first_embedded_sub or first_sub,
   }
@@ -800,6 +805,43 @@ end
 --   return new_file_sz == old_file_sz
 -- end
 
+---Run an ffmpeg command that writes options.tmpvideo and move the result
+---to the final video name
+---@param args string[] Command arguments
+---@param label string Name of the command for logs
+---@param options Options
+local function run_video_command(args, label, options)
+  local videoname = options.videoname
+  local tmpvideo = options.tmpvideo
+
+  mp.command_native_async({
+    name = 'subprocess',
+    args = args,
+    capture_stdout = true,
+    capture_stderr = true,
+  }, function(res, val, err)
+    if log_command_result(res, val, err, label, options.tmp) ~= 0 then
+      delete_lock_file(videoname)
+      return
+    end
+
+    local message = string.format('Video created - %s', videoname)
+    local success_replace, err_replace = replace_lock_file(tmpvideo, videoname)
+
+    if not success_replace then
+      message = string.format('Error copying to destination. Video in: %s', tmpvideo)
+      mp.osd_message(message, 2)
+      msg.info(message)
+      msg.info(err_replace)
+      delete_lock_file(videoname)
+      return
+    end
+
+    msg.info(message)
+    mp.osd_message(message)
+  end)
+end
+
 ---Cut segment of video with the requested starting and ending time
 ---@param start_time_l number Start time for the video segment
 ---@param end_time_l number End time for the video segment
@@ -816,7 +858,6 @@ local function cut_video(start_time_l, end_time_l, pathname, options)
     return
   end
 
-  local videoname = options.videoname
   local tmpvideo = options.tmpvideo
 
   -- Codecs for re-encoding 'libx264' and 'aac'
@@ -839,34 +880,9 @@ local function cut_video(start_time_l, end_time_l, pathname, options)
     tmpvideo, -- output file
   }
 
-  local cut_cmd = {
-    name = 'subprocess',
-    args = args_cut,
-    capture_stdout = true,
-    capture_stderr = true,
-  }
+  log_verbose('[GIF][ARGS] ffmpeg cut:', dump(args_cut))
 
-  mp.command_native_async(cut_cmd, function(res, val, err)
-    if log_command_result(res, val, err, 'ffmpeg->cut', options.tmp) ~= 0 then
-      delete_lock_file(options.videoname)
-      return
-    end
-
-    local message = string.format('Video created - %s', videoname)
-    local success_replace, err_replace = replace_lock_file(tmpvideo, videoname)
-
-    if not success_replace then
-      message = string.format('Error copying to destination. Gif in: %s', tmpvideo)
-      mp.osd_message(message, 2)
-      msg.info(message)
-      msg.info(err_replace)
-      delete_lock_file(videoname)
-      return
-    end
-
-    msg.info(message)
-    mp.osd_message(message)
-  end)
+  run_video_command(args_cut, 'ffmpeg->cut', options)
 end
 
 ---@class SubtitlePlan What subtitle to burn and where to get it from. Built synchronously from mpv state.
@@ -1266,6 +1282,112 @@ local function build_filtergraph(video_index, filters, sub, pts_origin, sub_inpu
   return graph .. chain
 end
 
+---Input arguments for bitmap subtitles. They are read from their own input
+---(the video itself for embedded ones) that starts a bit earlier than the video.
+---With -copyts both inputs keep source timestamps, so overlay keeps them in sync.
+---@param s Subtitle|nil
+---@param position number Start time of the clip in the processed file
+---@param duration number Duration of the clip
+---@return string[] Empty if the subtitle needs no extra input
+local function bitmap_sub_input_args(s, position, duration)
+  if s == nil or s.kind ~= 'bitmap' then
+    return {}
+  end
+  if s.external then
+    -- ffmpeg seeks relative to each file's start time, which differs between the
+    -- video and a subtitle file. Subtitle files are small: read them from the start.
+    return { '-t', tostring(position + duration + 1), '-i', s.file }
+  end
+  local sub_start = math.max(0, position - BITMAP_SUB_PREROLL)
+  -- Stop reading shortly after the clip end instead of waiting for the next subtitle
+  local sub_duration = position - sub_start + duration + 1
+  return { '-ss', tostring(sub_start), '-t', tostring(sub_duration), '-i', s.file }
+end
+
+---Video encoder arguments used when subtitles are burned into the video,
+---as the video can't be stream copied
+---@param options Options
+---@return string[]
+local function burn_video_codec_args(options)
+  if options.copyVideoCodec ~= nil and options.copyVideoCodec ~= '' and options.copyVideoCodec ~= 'copy' then
+    return { '-c:v', options.copyVideoCodec }
+  end
+  if string.lower(options.videoext or '') == 'webm' then
+    -- webm only accepts VP8/VP9/AV1
+    return { '-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '32', '-row-mt', '1' }
+  end
+  return { '-c:v', 'libx264', '-crf', '18', '-preset', 'veryfast' }
+end
+
+---@class StreamIndexes
+---@field video integer|nil Index of the video stream to use. Nil if there is no video
+---@field audio integer|nil Index of the audio stream to use. Nil to drop audio
+
+---Cut a segment of video burning subtitles into it.
+---The video is re-encoded (see burn_video_codec_args), audio uses copyAudioCodec.
+---@param start_time_l number Start time of the segment
+---@param end_time_l number End time of the segment
+---@param pathname string Path to the video to process
+---@param options Options
+---@param streams StreamIndexes
+---@param sub Subtitle Subtitle to burn
+local function burn_video(start_time_l, end_time_l, pathname, options, streams, sub)
+  local position = start_time_l
+  local duration = end_time_l - start_time_l
+
+  if start_time_l == -1 or end_time_l == -1 or start_time_l >= end_time_l then
+    mp.osd_message('Invalid start/end time.')
+    delete_lock_file(options.videoname)
+    return
+  end
+
+  msg.info('Creating video (with subtitles)')
+
+  -- Same timing as the gif passes: -copyts keeps source timestamps for the
+  -- filters, the output -ss makes the output start at 0
+  local args_burn = {
+    options.ffmpegCmd,
+    '-v',
+    'warning',
+    '-ss',
+    tostring(position),
+    '-t',
+    tostring(duration),
+    '-copyts',
+    '-i',
+    pathname,
+  }
+  for _, arg in ipairs(bitmap_sub_input_args(sub, position, duration)) do
+    table.insert(args_burn, arg)
+  end
+
+  local graph = build_filtergraph(streams.video, '', sub, sub.offset, 1) .. '[vout]'
+  for _, arg in ipairs({ '-lavfi', graph, '-map', '[vout]' }) do
+    table.insert(args_burn, arg)
+  end
+  if streams.audio ~= nil then
+    for _, arg in ipairs({ '-map', string.format('0:a:%d?', streams.audio), '-c:a', options.copyAudioCodec }) do
+      table.insert(args_burn, arg)
+    end
+  end
+  for _, arg in ipairs(burn_video_codec_args(options)) do
+    table.insert(args_burn, arg)
+  end
+  for _, arg in ipairs({
+    '-sn', -- subtitles are burned
+    '-ss',
+    tostring(position), -- output starts at 0 and copied audio from before the start is dropped
+    '-y',
+    options.tmpvideo,
+  }) do
+    table.insert(args_burn, arg)
+  end
+
+  log_verbose('[GIF][ARGS] ffmpeg burn:', dump(args_burn))
+
+  run_video_command(args_burn, 'ffmpeg->burn', options)
+end
+
 ---Creates a gif using ffmpeg
 ---@param start_time_l number Gif start time
 ---@param end_time_l number Gif end time
@@ -1309,24 +1431,8 @@ local function make_gif_internal(start_time_l, end_time_l, options, pathname, vi
   local filters = options.filters
   local palette_sub = options.paletteSubtitles and sub or nil
 
-  ---Input arguments for bitmap subtitles. They are read from their own input
-  ---(the video itself for embedded ones) that starts a bit earlier than the video.
-  ---With -copyts both inputs keep source timestamps, so overlay keeps them in sync.
-  ---@param s Subtitle|nil
-  ---@return string[]
   local function sub_input_args(s)
-    if s == nil or s.kind ~= 'bitmap' then
-      return {}
-    end
-    if s.external then
-      -- ffmpeg seeks relative to each file's start time, which differs between the
-      -- video and a subtitle file. Subtitle files are small: read them from the start.
-      return { '-t', tostring(position + duration + 1), '-i', s.file }
-    end
-    local sub_start = math.max(0, position - BITMAP_SUB_PREROLL)
-    -- Stop reading shortly after the gif end instead of waiting for the next subtitle
-    local sub_duration = position - sub_start + duration + 1
-    return { '-ss', tostring(sub_start), '-t', tostring(sub_duration), '-i', s.file }
+    return bitmap_sub_input_args(s, position, duration)
   end
 
   -- Both passes use -copyts: frames keep the timestamps of the processed file, so
@@ -1445,17 +1551,20 @@ end
 ---@param options Options Options for the file processing
 ---@param pathname string Path to local video
 ---@param was_downloaded boolean Flag that indicates if the video segment was downloaded with yt-dlp
----@param video_index integer|nil Index of the video stream to use
----@param sub Subtitle|nil Subtitle to burn into the gif
-local function process_local_video(start_time_l, end_time_l, options, pathname, was_downloaded, video_index, sub)
+---@param streams StreamIndexes Streams to use
+---@param sub Subtitle|nil Subtitle to burn into the gif and video
+local function process_local_video(start_time_l, end_time_l, options, pathname, was_downloaded, streams, sub)
   if options.save_gif then
-    make_gif_internal(start_time_l, end_time_l, options, pathname, video_index, sub)
+    make_gif_internal(start_time_l, end_time_l, options, pathname, streams.video, sub)
   else
     delete_lock_file(options.gifname)
   end
 
   if options.save_video then
-    if was_downloaded then
+    if sub ~= nil and streams.video ~= nil then
+      -- Burning subtitles requires re-encoding the video
+      burn_video(start_time_l, end_time_l, pathname, options, streams, sub)
+    elseif was_downloaded then
       -- Downloaded file already has the requested time
       -- Just copy file to final destination
       copy_file(pathname, options.videoname, options.tmp)
@@ -1561,7 +1670,7 @@ local function process_gif_request(with_subtitles)
   local has_video = info ~= nil and info.video ~= nil
 
   local plan = nil
-  if with_subtitles and options.save_gif then
+  if with_subtitles and (options.save_gif or options.save_video) then
     plan = plan_subtitle(info, is_local, pathname)
     if plan == nil then
       msg.info('There are no subtitle tracks')
@@ -1580,8 +1689,12 @@ local function process_gif_request(with_subtitles)
 
   if is_local then
     prepare_subtitle(plan, ctx, function(sub)
-      local video_index = has_video and info.video_index or nil
-      process_local_video(start_time_l, end_time_l, options, pathname, false, video_index, sub)
+      ---@type StreamIndexes
+      local streams = {
+        video = has_video and info.video_index or nil,
+        audio = info ~= nil and info.audio_index or nil,
+      }
+      process_local_video(start_time_l, end_time_l, options, pathname, false, streams, sub)
     end)
     return
   end
@@ -1597,9 +1710,10 @@ local function process_gif_request(with_subtitles)
       -- Wait for the other task, or the segment download failed (lock files are already removed)
       return
     end
-    -- The downloaded segment only contains one video stream
-    local video_index = has_video and 0 or nil
-    process_local_video(0, end_time_l - start_time_l, options, segment, true, video_index, subtitle)
+    -- The downloaded segment only contains one video and one audio stream
+    ---@type StreamIndexes
+    local streams = { video = has_video and 0 or nil, audio = 0 }
+    process_local_video(0, end_time_l - start_time_l, options, segment, true, streams, subtitle)
   end
 
   download_video_segment(start_time_l, end_time_l, options, function(path)

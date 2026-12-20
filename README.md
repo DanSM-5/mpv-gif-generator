@@ -55,8 +55,8 @@ You can of course map any of the 4 keybinfings separately using `keyStartTime`, 
 
 ### Subtitles
 
-<kbd>Ctrl+G</kbd> burns the subtitle track selected in mpv into the gif. If no track is selected, the first
-available one is used. mpv's `sub-delay` is applied.
+<kbd>Ctrl+G</kbd> burns the subtitle track selected in mpv into the gif, and into the video in `video` and `all`
+modes. If no track is selected, the first available one is used. mpv's `sub-delay` is applied.
 
 | Source                                                     | Supported |
 | ---------------------------------------------------------- | --------- |
@@ -67,6 +67,7 @@ available one is used. mpv's `sub-delay` is applied.
 | Videos played with `yt-dlp`                                | Yes, text only |
 
 - Styled ASS subtitles keep their embedded fonts.
+- Burning subtitles into a video requires re-encoding it (see `copyVideoCodec`), so it is slower than a plain cut.
 - Videos played with `yt-dlp`: the subtitles are downloaded with `yt-dlp` in the language of the track selected in
   mpv, or `ytdlpSubLang` if none is selected. Set `ytdlpAutoSubs=yes` to fall back to auto-generated captions.
 - Subtitle styling options from mpv (`sub-scale`, `sub-font`, ...) are not applied.
@@ -156,6 +157,8 @@ paletteSubtitles=yes
 # When cutting a local video you can specify a codec for reencoding the video like "libx256"
 # Using "copy" will preserver the original video codec.
 # This does not apply to videos played with yt-dlp.
+# When burning subtitles the video is always re-encoded: this codec is used unless it is "copy",
+# then "libx264" is used ("libvpx-vp9" for webm files). This also applies to videos played with yt-dlp.
 copyVideoCodec="copy"
 
 # When cutting a local video you can specify a codec for reencoding the audio like "aac"
