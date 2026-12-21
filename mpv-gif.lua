@@ -314,8 +314,8 @@ end
 --     return str:match("(.*"..sep..")")
 -- end
 
--- Seed with the process id too: mpv instances started in the same second would
--- otherwise generate the same ids and share temporary directories
+-- Seed process id + time so mpv instances started in the same second time
+-- won't share the same random seed
 local pid = utils.getpid and utils.getpid() or 0
 math.randomseed(os.time() * 1000 + pid % 1000)
 local random = math.random
@@ -1589,8 +1589,6 @@ local function download_video_segment(start_time_l, end_time_l, options, callbac
 
   local url = mp.get_property('path', '')
 
-  -- Subtitles are downloaded separately (see download_subtitle) as
-  -- --download-sections does not cut them to the segment.
   local args_ytdlp = {
     options.ytdlpCmd,
     '-v', -- For debug
