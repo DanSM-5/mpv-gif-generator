@@ -531,6 +531,7 @@ local COPYABLE_TEXT_SUB_CODECS = {
 ---@field video_index integer Index of the selected video among the video streams of the file (ffmpeg's 0:v:N)
 ---@field audio_index integer|nil Index of the selected audio among the audio streams of the file. Nil if none or external
 ---@field sub Track|nil Selected subtitle track, or the default to use if none is selected
+---@field sub_selected boolean Whether the user selected the subtitle track in mpv
 
 ---Position of a track among the tracks of the same type in the same file
 ---(the video itself, or an external file), as ffmpeg counts them in stream
@@ -607,6 +608,7 @@ local function get_tracks()
     audio_index = (audio ~= nil and not audio['external']) and stream_index(tracks, audio) or nil,
     -- Keep previous behavior: with no subtitle selected, use the first one available
     sub = sub or first_embedded_sub or first_sub,
+    sub_selected = sub ~= nil,
   }
 
   log_verbose('[GIF][TRACKS] video:', dump(info.video), 'index:', info.video_index, 'sub:', dump(info.sub))
@@ -942,7 +944,9 @@ local function plan_subtitle(info, is_local, pathname)
     kind = 'ytdlp',
     stream = 0,
     external = true,
-    lang = sub ~= nil and sub['lang'] or nil,
+    -- Only follow the language of a track the user selected. Otherwise the default track is
+    -- just the first one listed (e.g. alphabetical on YouTube), so use ytdlpSubLang instead.
+    lang = (sub ~= nil and info.sub_selected) and sub['lang'] or nil,
     delay = delay,
   }
 
