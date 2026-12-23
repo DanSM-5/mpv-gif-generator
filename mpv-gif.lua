@@ -1606,9 +1606,13 @@ local function download_video_segment(start_time_l, end_time_l, options, callbac
     '--output',
     options.segment_cmd, -- Name of the out file
     '--force-overwrites', -- Always overwrite previous file with same name in tmp dir
+    -- Select video and audio. A plain "mp4" format can pick a video-only stream
+    -- (e.g. on YouTube), leaving saved videos without sound. Prefer separate mp4/m4a
+    -- streams, then a single mp4 file, then anything.
     '-f',
-    'mp4', -- Select video format. Setting mp4 to get a mp4 container
-    -- "--remux-video", "mp4", -- Force always getting a mp4
+    'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b',
+    '--merge-output-format',
+    'mp4', -- Always produce the mp4 file expected in options.segment
     url,
   }
 
