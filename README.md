@@ -13,7 +13,8 @@ What's different from the other versions?
 - It is cross platform (it should work in windows and linux at least).
 - Keybindings are configurable. Default is "g" but you can change it to any A-Z key or set all keybindings
   manually.
-- Supports local videos as well as all videos supported by `yt-dlp`.
+- Supports local videos, videos streamed over http (e.g. served locally or direct links to video files)
+  and all videos supported by `yt-dlp`.
 - Highly configurable. No that you need to change much from the defaults but you can.
 
 ## Dependencies
@@ -64,17 +65,23 @@ modes. If no track is selected, the first available one is used. mpv's `sub-dela
 | Embedded bitmap subtitles (PGS, DVD, DVB)                  | Yes       |
 | External text files (`.srt`, `.ass`, `.vtt`, ...)          | Yes       |
 | External bitmap files (`.sup`, VobSub `.idx`)              | Yes       |
+| Videos streamed over http (direct links, local servers)    | Yes       |
 | Videos played with `yt-dlp`                                | Yes, text only |
 
 - Styled ASS subtitles keep their embedded fonts.
 - Burning subtitles into a video requires re-encoding it (see `copyVideoCodec`), so it is slower than a plain cut.
 - Videos played with `yt-dlp`: the subtitles are downloaded with `yt-dlp` in the language of the track selected in
   mpv, or `ytdlpSubLang` if none is selected. Set `ytdlpAutoSubs=yes` to fall back to auto-generated captions.
+- Videos streamed over http: URLs that mpv opens directly, without `yt-dlp`, are read by ffmpeg like local
+  files, embedded subtitles included. Embedded text subtitles are read from 10 seconds before the gif start,
+  so a line that started earlier than that is not shown.
 - Subtitle styling options from mpv (`sub-scale`, `sub-font`, ...) are not applied.
 - Subtitles are also used when generating the gif palette (`paletteSubtitles`), otherwise subtitle colors
   may be missing from the palette and the text looks noisy or discolored.
 
 ### Segments download
+
+Videos streamed over http (see [Subtitles](#subtitles)) are read directly and don't need a download.
 
 For videos played with `yt-dlp` it is required to download the segment of the video first which may take a bit of time. Be patient while the video downloads. You'll see a notification when gif processing starts.
 

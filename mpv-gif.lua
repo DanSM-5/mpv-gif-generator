@@ -1061,6 +1061,7 @@ end
 ---@field end_time number End time in the source video
 ---@field offset number Source time of the first frame of the processed video (start time for downloaded segments, 0 otherwise)
 ---@field url string? URL of the playing video, if it is not local
+---@field stream boolean Whether the video is a direct stream (see get_source)
 
 local SUB_BASENAME = 'mpv-gif-gen_sub'
 -- Subtitles downloaded by yt-dlp use their own name so they can't be confused with
@@ -1071,6 +1072,11 @@ local YTDLP_SUB_BASENAME = 'mpv-gif-gen_ytsub'
 -- ffmpeg drops subtitle images that start before the seek position, so an image
 -- already on screen at the gif start would be missing without this margin.
 local BITMAP_SUB_PREROLL = 10
+
+-- Seconds before the gif start to read embedded text subtitles of direct streams from.
+-- Reading them from the start would download the whole stream up to the gif,
+-- so only lines that start up to this long before the gif are found.
+local STREAM_TEXT_SUB_PREROLL = 10
 
 ---Check if a string looks like a URL (http://, memory://, ...)
 ---@param s string
@@ -1207,6 +1213,15 @@ local function extract_text_subtitle(plan, ctx, callback)
     'warning',
     '-y',
   }
+  if ctx.stream and not plan.external then
+    -- Seek close to the gif in streams instead of reading them from the start.
+    -- -copyts keeps source timestamps, so the extracted file has the same timing
+    -- as a full extraction.
+    local read_from = math.max(0, ctx.start_time - math.abs(plan.delay) - STREAM_TEXT_SUB_PREROLL)
+    for _, arg in ipairs({ '-ss', tostring(read_from), '-copyts' }) do
+      table.insert(args_extract, arg)
+    end
+  end
   for _, arg in ipairs({
     '-i',
     source,
@@ -1856,6 +1871,7 @@ local function process_gif_request(with_subtitles)
     end_time = end_time_l,
     offset = is_local and 0 or start_time_l,
     url = (not is_local) and pathname or nil,
+    stream = source.kind == 'stream',
   }
 
   if is_local then
