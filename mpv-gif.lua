@@ -160,12 +160,131 @@ local function replace_lock_file(source, destination)
   return ok, err
 end
 
----Check if the current playing asset is a video from the filesystem (local)
----@return boolean If the playing asset is local
-local function is_local_file()
-  -- Pathname for urls will be the url itself
-  local pathname = mp.get_property('path', '')
-  return string.find(pathname, '^https?://') == nil
+---@alias SourceKind
+---| 'local' # File from the filesystem
+---| 'stream' # URL that mpv opened directly, ffmpeg can read it like a local file
+---| 'ytdlp' # URL that mpv opened through yt-dlp
+---| 'unsupported' # Source that only mpv can read (dvd://, edl://, memory://, ...)
+
+---@class Source
+---@field kind SourceKind
+---@field location string Filesystem path for local files, the URL otherwise
+
+-- Network protocols that ffmpeg reads like mpv does. URLs with these protocols
+-- that mpv opened directly (without yt-dlp) are passed to ffmpeg as they are.
+local STREAM_PROTOCOLS = {
+  http = true,
+  https = true,
+  ftp = true,
+  rtmp = true,
+  rtmps = true,
+  rtsp = true,
+  rtsps = true,
+  srt = true,
+  udp = true,
+  tcp = true,
+}
+
+---Get the scheme of a URL (e.g. "https"), nil for filesystem paths
+---@param s string
+---@return string|nil
+local function url_scheme(s)
+  local scheme = string.match(s, '^(%a[%w+.-]*)://')
+  return scheme ~= nil and string.lower(scheme) or nil
+end
+
+---Convert a file:// URL to a filesystem path
+---@param url string
+---@return string
+local function file_url_to_path(url)
+  local path = string.gsub(url, '^[fF][iI][lL][eE]://[^/]*', '')
+  path = string.gsub(path, '%%(%x%x)', function(hex)
+    return string.char(tonumber(hex, 16))
+  end)
+  -- file:///C:/dir/video.mkv
+  if IS_WINDOWS then
+    path = string.gsub(path, '^/(%a:)', '%1')
+  end
+  return path
+end
+
+---Percent-encode characters that are not valid in URLs (spaces, non-ASCII, ...).
+---mpv does it before opening a URL, ffmpeg does not. Some servers build URLs
+---without escaping them (e.g. a local server that puts a file name in the query).
+---@param url string
+---@return string
+local function escape_url(url)
+  local escaped = string.gsub(url, "[^%w%-%._~:/%?#%[%]@!%$&'%(%)%*%+,;=%%]", function(c)
+    return string.format('%%%02X', string.byte(c))
+  end)
+  return escaped
+end
+
+---Get the result of yt-dlp if mpv opened the playing URL through it (mpv 0.36+)
+---@return table|nil
+local function get_ytdl_result()
+  local result = mp.get_property_native('user-data/mpv/ytdl/json-subprocess-result')
+  if type(result) == 'table' and result['status'] == 0 then
+    return result
+  end
+  return nil
+end
+
+---Get the video URL when yt-dlp only found a direct link to a video file.
+---yt-dlp runs before mpv opens a URL when ytdl_hook is set to try it first or the URL
+---matches its include list. For links to video files (e.g. a video served locally over
+---http) it reports "direct" and mpv opens the URL itself, so ffmpeg can read it too.
+---@return string|nil
+local function get_ytdl_direct_url()
+  local result = get_ytdl_result()
+  if result == nil or type(result['stdout']) ~= 'string' then
+    return nil
+  end
+  local info = utils.parse_json(result['stdout'])
+  if type(info) == 'table' and info['direct'] == true and type(info['url']) == 'string' then
+    return info['url']
+  end
+  return nil
+end
+
+---Check if mpv opened the playing URL through yt-dlp.
+---mpv's ytdl_hook only runs yt-dlp when mpv can't open a URL directly, or when the
+---URL matches its include list or starts with ytdl://. Direct links to video files and
+---videos served locally over http (http://localhost:<port>/...) are opened directly.
+---When yt-dlp runs, ytdl_hook stores its result in user-data (mpv 0.36+) and replaces
+---stream-open-filename with the media URLs it found.
+---@param path string
+---@return boolean
+local function opened_with_ytdl(path)
+  if get_ytdl_result() ~= nil then
+    return true
+  end
+  return mp.get_property('stream-open-filename', path) ~= path
+end
+
+---Find out where the playing asset comes from and how ffmpeg can read it
+---@return Source
+local function get_source()
+  local path = mp.get_property('path', '')
+  local scheme = url_scheme(path)
+
+  if scheme == nil then
+    return { kind = 'local', location = path }
+  end
+  if scheme == 'file' then
+    return { kind = 'local', location = file_url_to_path(path) }
+  end
+  local direct_url = get_ytdl_direct_url()
+  if direct_url ~= nil and STREAM_PROTOCOLS[url_scheme(direct_url) or ''] then
+    return { kind = 'stream', location = escape_url(direct_url) }
+  end
+  if opened_with_ytdl(path) then
+    return { kind = 'ytdlp', location = path }
+  end
+  if STREAM_PROTOCOLS[scheme] then
+    return { kind = 'stream', location = escape_url(path) }
+  end
+  return { kind = 'unsupported', location = path }
 end
 
 ---Replace all forward slash with backslash for windows
@@ -333,12 +452,11 @@ local function uuid()
   return id
 end
 
----Get the path of the playing asset from mpv
+---Get the absolute path of a local asset, ready to be passed to ffmpeg
+---@param initial_pathname string Path of the asset (see get_source)
 ---@return string
-local function get_path()
+local function get_path(initial_pathname)
   local is_absolute = nil
-  local initial_pathname = mp.get_property('path', '')
-  -- local filename = is_local and mp.get_property("filename/no-ext") or mp.get_property("media-title", mp.get_property("filename/no-ext"))
 
   local pathname = ffmpeg_esc(initial_pathname)
 
@@ -378,17 +496,48 @@ local function get_file_extension(name)
   return name:match('^.+(%..+)$')
 end
 
+-- Extensions kept for videos saved from direct streams. Others use mkv, which
+-- accepts any codec.
+local STREAM_VIDEO_EXTENSIONS = { mkv = true, mp4 = true, m4v = true, webm = true, mov = true }
+
+---Name and extension for files made from a direct stream.
+---Stream URLs often don't end with the file name (e.g. http://localhost:<port>/stream?id=...),
+---so the media title is used instead. It may hold a file name or path set by the server or a script.
+---@return string Name without extension
+---@return string Extension of the video file
+local function get_stream_file_name()
+  local title = mp.get_property('media-title', '')
+  local base = string.match(title, '([^/\\]+)$') or title
+  if base == '' then
+    base = mp.get_property('filename/no-ext', 'stream')
+  end
+  local name, ext = string.match(base, '^(.+)%.(%w+)$')
+  if name ~= nil and STREAM_VIDEO_EXTENSIONS[string.lower(ext)] then
+    return name, string.lower(ext)
+  end
+  return base, 'mkv'
+end
+
 ---Define the file names to be used for the gif or video
 ---@param options BaseOptions Options from the user
 ---@return string Name to be assined to the gif file
 ---@return string Name to be assined to the video file
 ---@return string Extension to be used for the video file
 local function get_file_names(options)
-  local is_local = is_local_file()
-  local filename = is_local and mp.get_property('filename/no-ext')
-    or mp.get_property('media-title', mp.get_property('filename/no-ext'))
+  local source = get_source()
+  local filename = nil
   ---@type string
-  local videoext = is_local and get_file_extension(mp.get_property('filename')) or 'mp4'
+  local videoext = nil
+  if source.kind == 'local' then
+    local basename = string.match(source.location, '([^/\\]+)$') or source.location
+    filename = string.match(basename, '^(.+)%.[^.]*$') or basename
+    videoext = get_file_extension(basename) or 'mkv'
+  elseif source.kind == 'stream' then
+    filename, videoext = get_stream_file_name()
+  else
+    filename = mp.get_property('media-title', mp.get_property('filename/no-ext'))
+    videoext = 'mp4'
+  end
   local file_path = options.outputDirectory .. '/' .. clean_string(filename)
   ---@type string
   local gifname = nil
@@ -932,8 +1081,8 @@ end
 
 ---Decide which subtitle to burn and how to obtain it
 ---@param info TrackInfo|nil Tracks of the playing asset
----@param is_local boolean Whether the playing asset is a local file
----@param pathname string Path to the local video
+---@param is_local boolean Whether ffmpeg can read the playing asset directly (local file or direct stream)
+---@param pathname string Path or URL of the video
 ---@return SubtitlePlan|nil Nil if there is no subtitle to burn
 local function plan_subtitle(info, is_local, pathname)
   local delay = mp.get_property_number('sub-delay', 0) or 0
@@ -962,13 +1111,14 @@ local function plan_subtitle(info, is_local, pathname)
     local is_memory = string.find(file, '^memory://') ~= nil
 
     -- Subtitles that mpv's ytdl_hook loaded from the web: let yt-dlp download them,
-    -- it handles cookies, headers and format selection.
+    -- it handles cookies, headers and format selection. Subtitle URLs of direct
+    -- streams (e.g. added with sub-add) are read by ffmpeg.
     if not is_local and is_url(file) and not is_memory then
       return ytdlp_plan
     end
 
     if kind == 'bitmap' and not is_local then
-      msg.warn('Bitmap subtitles are only supported for local videos')
+      msg.warn('Bitmap subtitles are not supported for videos opened with yt-dlp')
       return nil
     end
 
@@ -1056,6 +1206,8 @@ local function extract_text_subtitle(plan, ctx, callback)
     '-v',
     'warning',
     '-y',
+  }
+  for _, arg in ipairs({
     '-i',
     source,
     '-map',
@@ -1071,7 +1223,9 @@ local function extract_text_subtitle(plan, ctx, callback)
     '-f',
     'matroska', -- ffmpeg does not pick the muxer from the .mks extension
     output,
-  }
+  }) do
+    table.insert(args_extract, arg)
+  end
 
   log_verbose('[GIF][ARGS] ffmpeg subtitle:', dump(args_extract))
 
@@ -1670,8 +1824,19 @@ local function process_gif_request(with_subtitles)
   create_lock_file(options.videoname)
 
   -- Read mpv state now: it may change while files are prepared
-  local is_local = is_local_file()
-  local pathname = is_local and get_path() or mp.get_property('path', '')
+  local source = get_source()
+  log_verbose('[GIF][Source]', source.kind, source.location)
+  if source.kind == 'unsupported' then
+    local message = 'GIF: unsupported source ' .. (url_scheme(source.location) or '') .. '://'
+    msg.warn(message)
+    mp.osd_message(message, 3)
+    delete_lock_file(options.gifname)
+    delete_lock_file(options.videoname)
+    return
+  end
+  -- Direct streams are processed like local files: ffmpeg reads the URL itself
+  local is_local = source.kind ~= 'ytdlp'
+  local pathname = source.kind == 'local' and get_path(source.location) or source.location
   local info = get_tracks()
   local has_video = info ~= nil and info.video ~= nil
 
